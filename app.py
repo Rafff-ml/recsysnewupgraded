@@ -200,6 +200,115 @@ def parse_tmdb_search_to_cards(data, keyword: str, limit: int = 24):
     return suggestions, cards
 
 
+def run_app_test():
+    report = []
+
+    def add_result(step, passed, details):
+        report.append(
+            {
+                "step": step,
+                "status": "PASS" if passed else "FAIL",
+                "details": details,
+            }
+        )
+
+    for category in ("trending", "popular", "top_rated", "now_playing", "upcoming"):
+        params = {"category": category, "limit": 24}
+        api_get_json.clear("/home", params=params)
+        cards, err = api_get_json("/home", params=params)
+        passed = not err and isinstance(cards, list) and bool(cards)
+        details = f"{len(cards)} movies" if passed else (err or "No movies returned")
+        add_result(
+            f"Home feed — {category.replace('_', ' ').title()}", passed, details
+        )
+
+    query = "Inception"
+    api_get_json.clear("/tmdb/search", params={"query": query})
+    search_data, err = api_get_json("/tmdb/search", params={"query": query})
+    if not err and search_data:
+        suggestions, cards = parse_tmdb_search_to_cards(search_data, query)
+    else:
+        suggestions, cards = [], []
+    if err or not cards:
+        add_result("Movie search", False, err or f"No results for '{query}'")
+        return report
+
+    selected_id = suggestions[0][1] if suggestions else cards[0]["tmdb_id"]
+    selected_movie = next(
+        (movie for movie in cards if movie["tmdb_id"] == selected_id), cards[0]
+    )
+    add_result(
+        "Movie search",
+        True,
+        f"{len(cards)} results; automatically selected {selected_movie['title']}",
+    )
+
+    details_path = f"/movie/id/{selected_id}"
+    api_get_json.clear(details_path)
+    details, err = api_get_json(details_path)
+    if err or not details or not details.get("title"):
+        add_result("Movie details", False, err or "Movie details were incomplete")
+        return report
+    title = details["title"].strip()
+    add_result("Movie details", True, f"Loaded {title}")
+
+    bundle_params = {"query": title, "tfidf_top_n": 12, "genre_limit": 12}
+    api_get_json.clear("/movie/search", params=bundle_params)
+    bundle, err = api_get_json("/movie/search", params=bundle_params)
+    if not err and isinstance(bundle, dict):
+        tfidf_recommendations = bundle.get("tfidf_recommendations")
+        genre_recommendations = bundle.get("genre_recommendations")
+        tfidf_valid = isinstance(tfidf_recommendations, list)
+        genre_valid = isinstance(genre_recommendations, list)
+        tfidf_titles = [
+            item.get("tmdb", {}).get("title") or item.get("title")
+            for item in (tfidf_recommendations or [])
+            if isinstance(item, dict)
+        ]
+        genre_titles = [
+            item.get("title")
+            for item in (genre_recommendations or [])
+            if isinstance(item, dict) and item.get("title")
+        ]
+        add_result(
+            "Similar Movies (TF-IDF)",
+            tfidf_valid,
+            f"{len(tfidf_recommendations or [])} movies"
+            + (f": {', '.join(tfidf_titles[:3])}" if tfidf_titles else ""),
+        )
+        add_result(
+            "More Like This (Genre)",
+            genre_valid,
+            f"{len(genre_recommendations or [])} movies"
+            + (f": {', '.join(genre_titles[:3])}" if genre_titles else ""),
+        )
+    else:
+        add_result("Recommendation bundle", False, err or "Unexpected response")
+        fallback_params = {"tmdb_id": selected_id, "limit": 18}
+        api_get_json.clear("/recommend/genre", params=fallback_params)
+        genre_recommendations, fallback_err = api_get_json(
+            "/recommend/genre", params=fallback_params
+        )
+        genre_valid = not fallback_err and isinstance(genre_recommendations, list)
+        genre_titles = [
+            item.get("title")
+            for item in (genre_recommendations or [])
+            if isinstance(item, dict) and item.get("title")
+        ]
+        add_result(
+            "Genre recommendations (fallback)",
+            genre_valid,
+            (
+                f"{len(genre_recommendations or [])} movies"
+                + (f": {', '.join(genre_titles[:3])}" if genre_titles else "")
+                if genre_valid
+                else fallback_err or "Unexpected response"
+            ),
+        )
+
+    return report
+
+
 # =============================
 # SIDEBAR (clean)
 # =============================
@@ -216,6 +325,10 @@ with st.sidebar:
         index=0,
     )
     grid_cols = st.slider("Grid columns", 4, 8, 6)
+    if st.session_state.view == "home":
+        st.markdown("---")
+        if st.button("🧪 Run app test", key="run_app_test"):
+            st.session_state.app_test_report = run_app_test()
 
 # =============================
 # HEADER
@@ -226,6 +339,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 st.divider()
+
+if st.session_state.view == "home" and st.session_state.get("app_test_report"):
+    with st.expander("Automated app test results", expanded=True):
+        for result in st.session_state.app_test_report:
+            message = f"{result['step']}: {result['details']}"
+            if result["status"] == "PASS":
+                st.success(message)
+            else:
+                st.error(message)
 
 # ==========================================================
 # VIEW: HOME
